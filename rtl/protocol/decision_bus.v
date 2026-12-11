@@ -40,7 +40,14 @@ module decision_bus (
     output reg [159:0] answer,
     output reg changes,
     input wire [4:0] policy_status,
-    input wire [159:0] policy_view
+    input wire [159:0] policy_view,
+    input wire finish_deferred,
+    input wire [4:0] close_apply_status,
+    input wire [159:0] close_apply_view,
+    input wire close_query,
+    input wire [159:0] close_view,
+    input wire late_hit,
+    input wire [159:0] late_view
 );
     reg finishing;
     reg cancelling;
@@ -80,7 +87,10 @@ module decision_bus (
                 end
                 `OP_SAMPLE, `OP_RESYNC: begin
                     changes = 1'b1;
-                    if (instrument_status != `ST_OK) begin
+                    if (op == `OP_SAMPLE && late_hit) begin
+                        decision = `ST_LATE;
+                        answer = late_view;
+                    end else if (instrument_status != `ST_OK) begin
                         decision = instrument_status;
                     end else if (op == `OP_RESYNC) begin
                         decision = resync_status;
@@ -104,6 +114,14 @@ module decision_bus (
                         decision = access_status;
                     end else if (cancelling && (held || partial || units != 0)) begin
                         decision = `ST_CANCEL;
+                    end else if (finishing && finish_deferred) begin
+                        // Deferred close application: acceptance yields
+                        // ST_PENDING plus the application view; it never posts
+                        // an invoice on this request edge.
+                        decision = close_apply_status;
+                        if (decision == `ST_PENDING) begin
+                            answer = close_apply_view;
+                        end
                     end else if (finishing && !seeded) begin
                         decision = `ST_UNSEEDED;
                     end else begin
@@ -111,7 +129,7 @@ module decision_bus (
                     end
                 end
                 `OP_SESSION: begin
-                    answer = session_view;
+                    answer = close_query ? close_view : session_view;
                 end
                 `OP_METER: begin
                     answer = meter_view;

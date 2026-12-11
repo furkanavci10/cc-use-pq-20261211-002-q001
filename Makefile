@@ -4,7 +4,7 @@ IVERILOG ?= iverilog
 VVP ?= vvp
 YOSYS ?= yosys
 OUT ?= /tmp/shore-ledger
-.PHONY: test synth acceptance
+.PHONY: test synth acceptance acceptance-close
 
 test:
 	mkdir -p "$(OUT)"
@@ -14,15 +14,24 @@ test:
 	$(VVP) "$(OUT)/charge.vvp"
 	$(IVERILOG) -g2012 $(INC) -s ledger_tb -o "$(OUT)/ledger.vvp" $(RTL) tests/ledger_tb.sv
 	$(VVP) "$(OUT)/ledger.vvp"
+	$(IVERILOG) -g2012 $(INC) -s close_tb -o "$(OUT)/close.vvp" $(RTL) tests/close_tb.sv
+	$(VVP) "$(OUT)/close.vvp"
 
 acceptance:
 	mkdir -p "$(OUT)"
 	$(IVERILOG) -g2012 $(INC) -s ledger_tb -o "$(OUT)/ledger.vvp" $(RTL) tests/ledger_tb.sv
 	$(VVP) "$(OUT)/ledger.vvp" +vcd="$(OUT)/shore-ledger.vcd"
 	awk -f tools/check_wave.awk "$(OUT)/shore-ledger.vcd"
+	$(MAKE) acceptance-close OUT="$(OUT)"
+
+acceptance-close:
+	mkdir -p "$(OUT)"
+	$(IVERILOG) -g2012 $(INC) -s close_tb -o "$(OUT)/close.vvp" $(RTL) tests/close_tb.sv
+	$(VVP) "$(OUT)/close.vvp" +vcd="$(OUT)/close-ledger.vcd"
+	awk -f tools/check_close_wave.awk -v expect_handoff=16 "$(OUT)/close-ledger.vcd"
 
 synth:
 	mkdir -p "$(OUT)"
 	$(YOSYS) -Q -T -l "$(OUT)/synth.log" -p 'read_verilog $(INC) $(RTL); hierarchy -check -top shore_ledger; proc; select -assert-none t:$$dlatch t:$$adlatch; synth -top shore_ledger; check -assert; select -assert-none t:$$_DLATCH*; select -assert-max 34000 t:$$_*; select -assert-max 8999 t:*DFF*; select -assert-any t:*DFF*; select -clear; stat; write_json "$(OUT)/shore-ledger.json"' > "$(OUT)/synth.console"
-	sed -n '/^=== design hierarchy ===/,/^End of script/p' "$(OUT)/synth.log" | sed -n '/Number of cells:/,$p' | tail -n 20
+	sed -n '/^=== design hierarchy ===/,/^End of script/p' "$(OUT)/synth.log" | sed -n '/Number of cells:/,$$p' | tail -n 20
 

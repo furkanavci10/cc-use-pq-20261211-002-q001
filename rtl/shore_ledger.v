@@ -109,6 +109,43 @@ module shore_ledger (
     wire [2:0] account_outstanding;
     wire account_limited;
 
+    // Deferred close application (指定终读 / 截止时间) support.
+    wire        finish_is;
+    wire [1:0]  finish_kind;
+    wire        finish_deferred;
+    wire        finish_shape_ok;
+    wire [15:0] finish_design_meter;
+    wire [7:0]  finish_design_seq;
+    wire [23:0] finish_design_count;
+    wire [31:0] finish_deadline;
+    wire [1:0]  state_bay;
+    wire        desk_grant;
+    wire [1:0]  desk_bay;
+    wire [1:0]  grant_kind;
+    wire [4:0]  close_apply_status;
+    wire [159:0] close_apply_view;
+    wire        late_hit;
+    wire [159:0] late_view;
+    wire [159:0] close_view;
+    wire        close_query;
+    wire        apply_accept;
+    wire        sample_frame_fire;
+    wire        outbox_valid;
+    wire        outbox_full;
+    wire [2:0]  outbox_count;
+    wire [159:0] outbox_record;
+    wire        outbox_transfer;
+    wire        spool_push;
+    wire [159:0] spool_record;
+    wire        accounts_post;
+    wire [1:0]  posted_bay_mux;
+    wire        record_partial;
+    wire        record_is_cancel;
+    wire [15:0] close_accepted;
+    wire [15:0] close_final;
+    wire [15:0] close_deadline;
+    wire [15:0] close_late;
+
     wire is_cancel = request_op == `OP_CANCEL;
     wire rate_commit = fire && request_op == `OP_RATE_SET && decision == `ST_OK;
     wire open_session = fire && request_op == `OP_START && decision == `ST_OK;
@@ -127,6 +164,26 @@ module shore_ledger (
     wire [7:0] log_gap = sample_commit ? sample_gap : 8'b0;
     wire log_wrap = sample_commit && sample_wrap;
     wire log_cap = sample_commit && cap_report;
+
+    // The per-bay state arrays are normally read through the current request
+    // bay. During an autonomous adjudication grant they are read through the
+    // granted application bay so the immutable record snapshots the right
+    // session/charge state. Grants only run while request_valid is low.
+    assign sample_frame_fire = fire && well_formed && request_op == `OP_SAMPLE;
+    assign close_query = request_op == `OP_SESSION && well_formed &&
+                         (request_session != 16'd0 || request_data[0]);
+    assign state_bay = desk_grant ? desk_bay : request_bay;
+    assign apply_accept = fire && request_op == `OP_FINISH &&
+                          finish_deferred && decision == `ST_PENDING;
+    assign outbox_transfer = outbox_valid && invoice_space && !post_invoice;
+    assign spool_push = post_invoice || outbox_transfer;
+    assign spool_record = post_invoice ? invoice_record : outbox_record;
+    assign accounts_post = post_invoice || desk_grant;
+    assign posted_bay_mux = desk_grant ? desk_bay : request_bay;
+    // Deadline adjudication always signs an incomplete voucher; a final-match
+    // settlement keeps the session's existing dispute/incomplete marker.
+    assign record_partial = partial || (desk_grant && grant_kind == 2'd2);
+    assign record_is_cancel = post_invoice && is_cancel;
 
     wire [159:0] invoice_record;
     reg [159:0] session_view;
@@ -192,6 +249,8 @@ module shore_ledger (
             totals_view[114:112] = occupancy;
             totals_view[117:115] = high_water;
             totals_view[121:118] = active_mask;
+            totals_view[137:122] = close_accepted;
+            totals_view[153:138] = close_late;
         end
 
         account_view = 0;
@@ -254,9 +313,9 @@ module shore_ledger (
 
     session_book sessions (
         .clk(clk), .rst(rst),
-        .bay(request_bay),
+        .bay(state_bay),
         .start(open_session),
-        .finish(post_invoice),
+        .finish(post_invoice || desk_grant),
         .mark_fault(sample_fault),
         .requested_id(request_session),
         .requested_meter(request_data[47:32]),
@@ -285,9 +344,9 @@ module shore_ledger (
 
     meter_capture meters (
         .clk(clk), .rst(rst),
-        .bay(request_bay),
+        .bay(state_bay),
         .new_session(open_session),
-        .closed(post_invoice),
+        .closed(post_invoice || desk_grant),
         .observe(sample_capture),
         .reanchor(resync_commit),
         .raw_count(request_data[23:0]),
@@ -312,7 +371,7 @@ module shore_ledger (
 
     charge_book charges (
         .clk(clk), .rst(rst),
-        .bay(request_bay),
+        .bay(state_bay),
         .opened(open_session),
         .bill_sample(sample_commit),
         .delta(sample_units),
@@ -330,8 +389,8 @@ module shore_ledger (
 
     invoice_spool spool (
         .clk(clk), .rst(rst),
-        .push(post_invoice),
-        .record(invoice_record),
+        .push(spool_push),
+        .record(spool_record),
         .can_push(invoice_space),
         .invoice_valid(invoice_valid),
         .invoice_ready(invoice_ready),
@@ -346,12 +405,12 @@ module shore_ledger (
     berth_accounts accounts (
         .clk(clk), .rst(rst),
         .inspect_bay(request_bay),
-        .posted(post_invoice),
-        .posted_bay(request_bay),
+        .posted(accounts_post),
+        .posted_bay(posted_bay_mux),
         .posted_units(units),
         .posted_amount(amount),
-        .posted_cancelled(is_cancel),
-        .posted_partial(partial),
+        .posted_cancelled(record_is_cancel),
+        .posted_partial(record_partial),
         .handed(handoff),
         .handed_bay(invoice_data[17:16]),
         .handed_amount(invoice_data[147:100]),
@@ -401,7 +460,7 @@ module shore_ledger (
 
     berth_policy policy (
         .clk(clk), .rst(rst),
-        .bay(request_bay),
+        .bay(state_bay),
         .active(active),
         .install(fire && well_formed && request_op == `OP_POLICY && request_data[63]),
         .expected_version(request_data[15:0]),
@@ -417,12 +476,81 @@ module shore_ledger (
     );
 
     invoice_fields record_fields (
-        .bay(request_bay), .session_id(session_id),
+        .bay(state_bay), .session_id(session_id),
         .rate_slot(rate_slot), .rate_revision(rate_revision), .price(price),
         .session_cap(session_cap), .units(units), .amount(amount),
-        .is_cancel(is_cancel), .partial(partial), .cap_reached(cap_reached),
+        .is_cancel(record_is_cancel), .partial(record_partial),
+        .cap_reached(cap_reached),
         .arithmetic_limited(arithmetic_limited), .policy_version(policy_version),
         .invoice_record(invoice_record)
+    );
+
+    finish_codec finish_codec_inst (
+        .op(request_op),
+        .data(request_data),
+        .is_finish(finish_is),
+        .kind(finish_kind),
+        .deferred(finish_deferred),
+        .shape_ok(finish_shape_ok),
+        .design_meter(finish_design_meter),
+        .design_seq(finish_design_seq),
+        .design_count(finish_design_count),
+        .deadline_cycles(finish_deadline)
+    );
+
+    settle_queue close_outbox (
+        .clk(clk), .rst(rst),
+        .push(desk_grant),
+        .push_data(invoice_record),
+        .pop(outbox_transfer),
+        .pop_data(outbox_record),
+        .valid(outbox_valid),
+        .full(outbox_full),
+        .count(outbox_count)
+    );
+
+    close_desk close_desk_inst (
+        .clk(clk), .rst(rst),
+        .probe_op(request_op),
+        .probe_bay(request_bay),
+        .probe_session(request_session),
+        .probe_data(request_data),
+        .probe_well_formed(well_formed),
+        .request_valid(request_valid),
+        .sample_fire(sample_frame_fire),
+        .apply_accept(apply_accept),
+        .apply_bay(request_bay),
+        .apply_session(request_session),
+        .apply_tag(request_tag),
+        .apply_kind(finish_kind),
+        .apply_session_meter(meter_id),
+        .apply_design_meter(finish_design_meter),
+        .apply_design_seq(finish_design_seq),
+        .apply_design_count(finish_design_count),
+        .apply_deadline(finish_deadline),
+        .apply_access_status(access_status),
+        .apply_seeded(seeded),
+        .sample_commit(sample_commit),
+        .snap_units(units),
+        .snap_amount(amount),
+        .handoff(handoff),
+        .handed_record(invoice_data),
+        .outbox_full(outbox_full),
+        .query_bay(request_bay),
+        .query_session(request_session),
+        .query_latest(request_data[0]),
+        .apply_status(close_apply_status),
+        .apply_view(close_apply_view),
+        .late_hit(late_hit),
+        .late_view(late_view),
+        .close_view(close_view),
+        .desk_grant(desk_grant),
+        .desk_bay(desk_bay),
+        .grant_kind(grant_kind),
+        .stat_accepted(close_accepted),
+        .stat_final(close_final),
+        .stat_deadline(close_deadline),
+        .stat_late(close_late)
     );
 
     decision_bus arbiter (
@@ -465,6 +593,13 @@ module shore_ledger (
         .answer(answer),
         .changes(changes),
         .policy_status(policy_status),
-        .policy_view(policy_view)
+        .policy_view(policy_view),
+        .finish_deferred(finish_deferred),
+        .close_apply_status(close_apply_status),
+        .close_apply_view(close_apply_view),
+        .close_query(close_query),
+        .close_view(close_view),
+        .late_hit(late_hit),
+        .late_view(late_view)
     );
 endmodule

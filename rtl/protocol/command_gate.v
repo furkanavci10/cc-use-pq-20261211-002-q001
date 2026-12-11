@@ -28,6 +28,8 @@ module command_gate (
     reg session_required;
     reg body_ok;
     reg known;
+    reg session_field_ok;
+    reg finish_shape;
     wire response_space = !response_valid || response_ready;
     wire close_opcode = request_op == `OP_FINISH || request_op == `OP_CANCEL;
 
@@ -35,6 +37,26 @@ module command_gate (
         session_required = 1'b0;
         body_ok = 1'b0;
         known = 1'b1;
+        session_field_ok = 1'b1;
+        finish_shape = 1'b0;
+
+        // Shape validation for the extended OP_FINISH data encodings. The
+        // canonical decode lives in finish_codec; this keeps the gate able to
+        // reject malformed applications before the decision bus.
+        if (request_op == `OP_FINISH && request_data != 64'd0) begin
+            if (request_data[63] && !request_data[62]) begin
+                finish_shape = (request_data[61:48] == 14'd0) &&
+                               (request_data[47:32] != 16'd0);
+            end else if (request_data[63] && request_data[62]) begin
+                finish_shape = (request_data[61:32] == 30'd0) &&
+                               (request_data[31:0] != 32'd0);
+            end else if (request_data[63:48] == 4'd0 &&
+                         request_data[47:32] != 16'd0) begin
+                // Sample-shaped designated final descriptor.
+                finish_shape = 1'b1;
+            end
+        end
+
         case (request_op)
             `OP_RATE_SET: begin
                 body_ok = request_data[63:24] == 0 && request_data[15:0] != 0;
@@ -51,10 +73,22 @@ module command_gate (
             end
             `OP_FINISH, `OP_CANCEL: begin
                 session_required = 1'b1;
-                body_ok = request_data == 0;
+                if (request_op == `OP_FINISH) begin
+                    body_ok = request_data == 64'd0 || finish_shape;
+                end else begin
+                    body_ok = request_data == 64'd0;
+                end
             end
-            `OP_SESSION, `OP_RATE_READ,
-            `OP_METER, `OP_CHARGE: begin
+            `OP_SESSION: begin
+                // data == 0: legacy current-session view (session field 0) or
+                // close-application lookup by nonzero session id.
+                // data == 1: latest retained close application on the bay.
+                body_ok = request_data == 64'd0 || request_data == 64'd1;
+                if (request_data == 64'd1) begin
+                    session_field_ok = request_session == 16'd0;
+                end
+            end
+            `OP_RATE_READ, `OP_METER, `OP_CHARGE: begin
                 body_ok = request_data == 0;
             end
             `OP_ACCOUNT: begin
@@ -78,8 +112,12 @@ module command_gate (
                 known = 1'b0;
             end
         endcase
-        well_formed = known && body_ok &&
-                      (session_required ? request_session != 0 : request_session == 0);
+        if (session_required) begin
+            session_field_ok = session_field_ok && request_session != 16'd0;
+        end else if (request_op != `OP_SESSION) begin
+            session_field_ok = session_field_ok && request_session == 16'd0;
+        end
+        well_formed = known && body_ok && session_field_ok;
     end
 
     assign closing = well_formed && close_opcode && decision == `ST_OK;

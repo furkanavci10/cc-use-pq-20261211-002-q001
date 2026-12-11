@@ -108,7 +108,7 @@ module receipt_log (
                 end
             end
             case (event_status)
-                `ST_OK: accepted <= increment(accepted);
+                `ST_OK, `ST_PENDING: accepted <= increment(accepted);
                 `ST_RETRY: duplicate <= increment(duplicate);
                 default: rejected <= increment(rejected);
             endcase
